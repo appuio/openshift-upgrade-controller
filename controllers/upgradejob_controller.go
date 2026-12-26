@@ -714,7 +714,7 @@ func (r *UpgradeJobReconciler) createHookJob(
 
 	job := batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        jobName(uj.Name, hook.Name, string(event), "hook"),
+			Name:        jobName(uj.Name, hook.Name, string(event), trackingKey, "hook"),
 			Namespace:   uj.Namespace,
 			Annotations: tmpl.Annotations,
 			Labels:      ll,
@@ -734,7 +734,9 @@ func (r *UpgradeJobReconciler) createHookJob(
 	return job, nil
 }
 
+// jobName joins all non-empty elements to a valid job name.
 func jobName(elems ...string) string {
+	elems = slices.DeleteFunc(elems, func(e string) bool { return e == "" })
 	name := strings.Join(elems, "-")
 	name = strings.ToLower(name)
 	if len(name) > 63 {
@@ -947,6 +949,10 @@ func (r *UpgradeJobReconciler) pauseUnpauseMachineConfigPools(ctx context.Contex
 		}); err != nil {
 			return true, fmt.Errorf("failed to list machine config pools %q: %w", pool.MatchLabels, err)
 		}
+		// The cache returns the pools in random order. Sort them so that only one unpause hook runs at a time.
+		slices.SortFunc(mcpl.Items, func(a, b machineconfigurationv1.MachineConfigPool) int {
+			return strings.Compare(a.Name, b.Name)
+		})
 		for _, mcp := range mcpl.Items {
 			l = l.WithValues("pool", mcp.Name, "paused", mcp.Spec.Paused)
 			controllerManagesPools = true
