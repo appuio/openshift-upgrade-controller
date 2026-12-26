@@ -2040,6 +2040,117 @@ func Test_UpgradeJobReconciler_Reconcile_PausedMachineConfigPools_EnsureUnpause(
 	})
 }
 
+func Test_UpgradeJobReconciler_Reconcile_PausedMachineConfigPools_MultiplePools(t *testing.T) {
+	ctx := log.IntoContext(t.Context(), testr.New(t))
+	clock := mockClock{now: time.Date(2022, 12, 4, 22, 45, 0, 0, time.UTC)}
+
+	ucv := &configv1.ClusterVersion{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "version",
+		},
+		Status: configv1.ClusterVersionStatus{
+			AvailableUpdates: []configv1.Release{
+				{Version: "4.5.13"},
+			},
+			History: []configv1.UpdateHistory{
+				{
+					Version: "4.5.13",
+					State:   configv1.CompletedUpdate,
+				},
+			},
+		},
+	}
+
+	pools := []*machineconfigurationv1.MachineConfigPool{
+		{ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Labels: map[string]string{"delayed": "true"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "pool-b", Labels: map[string]string{"delayed": "true"}}},
+	}
+	for _, pool := range pools {
+		pool.Status.MachineCount = 3
+	}
+
+	upgradeJob := &managedupgradev1beta1.UpgradeJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "upgrade-1234-4-5-13",
+			Namespace: "appuio-openshift-upgrade-controller",
+		},
+		Spec: managedupgradev1beta1.UpgradeJobSpec{
+			StartBefore: metav1.NewTime(clock.Now().Add(3 * time.Hour)),
+			StartAfter:  metav1.NewTime(clock.Now().Add(-time.Minute)),
+			DesiredVersion: &configv1.Update{
+				Version: "4.5.13",
+			},
+			UpgradeJobConfig: managedupgradev1beta1.UpgradeJobConfig{
+				UpgradeTimeout: metav1.Duration{Duration: 12 * time.Hour},
+				MachineConfigPools: []managedupgradev1beta1.UpgradeJobMachineConfigPoolSpec{
+					{
+						MatchLabels: &metav1.LabelSelector{
+							MatchLabels: map[string]string{"delayed": "true"},
+						},
+						DelayUpgrade: managedupgradev1beta1.UpgradeJobMachineConfigPoolDelayUpgradeSpec{
+							DelayMin: metav1.Duration{Duration: 1 * time.Hour},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	upgradeJobHook := &managedupgradev1beta1.UpgradeJobHook{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "notify",
+			Namespace: "appuio-openshift-upgrade-controller",
+		},
+		Spec: managedupgradev1beta1.UpgradeJobHookSpec{
+			Events: []managedupgradev1beta1.UpgradeEvent{
+				managedupgradev1beta1.EventMachineConfigPoolUnpause,
+			},
+			Template: batchv1.JobTemplateSpec{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name: "test",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	client := controllerClient(t, ucv, upgradeJob, upgradeJobHook, pools[0], pools[1])
+
+	subject := &UpgradeJobReconciler{
+		Client: client,
+		Scheme: client.Scheme(),
+
+		Clock: &clock,
+
+		ManagedUpstreamClusterVersionName: "version",
+	}
+
+	reconcileNTimes(t, subject, ctx, requestForObject(upgradeJob), 10)
+	for _, pool := range pools {
+		require.NoError(t, client.Get(ctx, requestForObject(pool).NamespacedName, pool))
+		require.Truef(t, pool.Spec.Paused, "should have paused %s mcp", pool.Name)
+	}
+
+	clock.Advance(time.Hour)
+	for _, pool := range pools {
+		checkAndCompleteHook(t, client, subject, upgradeJob, upgradeJobHook, managedupgradev1beta1.EventMachineConfigPoolUnpause, pool.Name, false, false)
+		require.NoError(t, client.Get(ctx, requestForObject(pool).NamespacedName, pool))
+		require.Falsef(t, pool.Spec.Paused, "should have unpaused %s mcp", pool.Name)
+	}
+}
+
+func Test_jobName(t *testing.T) {
+	require.Equal(t, "upgrade-notify-create-hook", jobName("upgrade", "notify", "Create", noTrackingKey, "hook"))
+	require.Equal(t, "upgrade-notify-machineconfigpoolunpause-pool-a-hook", jobName("upgrade", "notify", "MachineConfigPoolUnpause", "pool-a", "hook"))
+}
+
 func Test_JobFromClusterVersionHandler(t *testing.T) {
 	ctx := log.IntoContext(t.Context(), testr.New(t))
 
