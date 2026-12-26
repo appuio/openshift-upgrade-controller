@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2124,7 +2125,7 @@ func Test_UpgradeJobReconciler_Reconcile_PausedMachineConfigPools_MultiplePools(
 	client := controllerClient(t, ucv, upgradeJob, upgradeJobHook, pools[0], pools[1])
 
 	subject := &UpgradeJobReconciler{
-		Client: client,
+		Client: shufflePools(client),
 		Scheme: client.Scheme(),
 
 		Clock: &clock,
@@ -2139,11 +2140,33 @@ func Test_UpgradeJobReconciler_Reconcile_PausedMachineConfigPools_MultiplePools(
 	}
 
 	clock.Advance(time.Hour)
+	reconcileNTimes(t, subject, ctx, requestForObject(upgradeJob), 5)
+	var jobs batchv1.JobList
+	require.NoError(t, client.List(ctx, &jobs))
+	require.Equal(t, 1, len(jobs.Items), "should wait for the first hook before starting the next one")
+
 	for _, pool := range pools {
 		checkAndCompleteHook(t, client, subject, upgradeJob, upgradeJobHook, managedupgradev1beta1.EventMachineConfigPoolUnpause, pool.Name, false, false)
 		require.NoError(t, client.Get(ctx, requestForObject(pool).NamespacedName, pool))
 		require.Falsef(t, pool.Spec.Paused, "should have unpaused %s mcp", pool.Name)
 	}
+}
+
+// shufflePools reverses every other list of pools, the real cache has no fixed order.
+func shufflePools(c client.WithWatch) client.WithWatch {
+	var reverse bool
+	return interceptor.NewClient(c, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, list, opts...)
+			if pools, ok := list.(*machineconfigurationv1.MachineConfigPoolList); ok {
+				if reverse {
+					slices.Reverse(pools.Items)
+				}
+				reverse = !reverse
+			}
+			return err
+		},
+	})
 }
 
 func Test_jobName(t *testing.T) {

@@ -949,6 +949,10 @@ func (r *UpgradeJobReconciler) pauseUnpauseMachineConfigPools(ctx context.Contex
 		}); err != nil {
 			return true, fmt.Errorf("failed to list machine config pools %q: %w", pool.MatchLabels, err)
 		}
+		// The cache returns the pools in random order. Sort them so that only one unpause hook runs at a time.
+		slices.SortFunc(mcpl.Items, func(a, b machineconfigurationv1.MachineConfigPool) int {
+			return strings.Compare(a.Name, b.Name)
+		})
 		for _, mcp := range mcpl.Items {
 			l = l.WithValues("pool", mcp.Name, "paused", mcp.Spec.Paused)
 			controllerManagesPools = true
